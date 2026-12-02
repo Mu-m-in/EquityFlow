@@ -35,11 +35,13 @@ const {
   MarketDataError,
   getMarketHistory,
   getMarketQuote,
+  getMarketDataRequestGroups,
   getWatchlistSymbol,
   searchMarketSymbols,
 } = require("./services/marketDataService");
 const { summarizePortfolio } = require("./services/portfolioSummary");
 const { logMarketDataUnavailable } = require("./services/marketDataLogging");
+const { createMarketDataScheduler } = require("./services/marketDataScheduler");
 
 const PORT = Number(process.env.PORT) || 3002;
 const uri = process.env.MONGO_URL;
@@ -499,39 +501,64 @@ app.get("/watchlist", requireAppOrDashboardAuth, async (req, res) => {
     const tradableSymbols = new Set(
       defaultStocks.map((stock) => stock.symbol),
     );
-    const quotes = await Promise.all(
-      stocks.map(async (stock) => {
-        try {
-          const quote = await getMarketQuote(stock.symbol);
-          const changePercent = quote.changePercent;
-          return {
-            symbol: stock.symbol,
-            companyName: quote.companyName,
-            price: quote.price,
-            percent: Number.isFinite(changePercent)
-              ? `${changePercent > 0 ? "+" : ""}${changePercent.toFixed(2)}%`
-              : "—",
-            isDown: Number.isFinite(changePercent) && changePercent < 0,
-            timestamp: quote.timestamp,
-            source: quote.source,
-            isStale: quote.isStale,
-            canTrade: tradableSymbols.has(stock.symbol),
-          };
-        } catch (error) {
-          logMarketDataUnavailable(stock.symbol, error);
-          return {
-            symbol: stock.symbol,
-            price: null,
-            percent: "—",
-            isDown: false,
-            canTrade: tradableSymbols.has(stock.symbol),
-            isStale: true,
-          };
-        }
-      }),
+    const loadWatchlistQuote = async (stock) => {
+      try {
+        const quote = await getMarketQuote(stock.symbol);
+        const changePercent = quote.changePercent;
+        return {
+          symbol: stock.symbol,
+          companyName: quote.companyName,
+          price: quote.price,
+          percent: Number.isFinite(changePercent)
+            ? `${changePercent > 0 ? "+" : ""}${changePercent.toFixed(2)}%`
+            : "—",
+          isDown: Number.isFinite(changePercent) && changePercent < 0,
+          timestamp: quote.timestamp,
+          source: quote.source,
+          isStale: quote.isStale,
+          canTrade: tradableSymbols.has(stock.symbol),
+        };
+      } catch (error) {
+        logMarketDataUnavailable(stock.symbol, error);
+        return {
+          symbol: stock.symbol,
+          price: null,
+          percent: "—",
+          isDown: false,
+          canTrade: tradableSymbols.has(stock.symbol),
+          isStale: true,
+        };
+      }
+    };
+    const requestGroups = await getMarketDataRequestGroups(
+      stocks.map((stock) => stock.symbol),
+    );
+    const stocksBySymbol = new Map(stocks.map((stock) => [stock.symbol, stock]));
+    const [uncachedQuotes, cachedQuotes] = await Promise.all([
+      Promise.all(
+        requestGroups.uncached.map((symbol) =>
+          loadWatchlistQuote(stocksBySymbol.get(symbol)),
+        ),
+      ),
+      Promise.all(
+        requestGroups.cached.map((symbol) =>
+          loadWatchlistQuote(stocksBySymbol.get(symbol)),
+        ),
+      ),
+    ]);
+    const refreshableQuotes = await Promise.all(
+      requestGroups.refreshable.map((symbol) =>
+        loadWatchlistQuote(stocksBySymbol.get(symbol)),
+      ),
+    );
+    const quotesBySymbol = new Map(
+      [...uncachedQuotes, ...cachedQuotes, ...refreshableQuotes].map((quote) => [
+        quote.symbol,
+        quote,
+      ]),
     );
 
-    return res.json(quotes);
+    return res.json(stocks.map((stock) => quotesBySymbol.get(stock.symbol)));
   } catch (error) {
     console.error("Unable to load watchlist market data", error);
     return res.status(500).json({ message: "Unable to load watchlist" });
@@ -820,6 +847,7 @@ app.use((error, req, res, next) => {
 
 let server;
 let shutdownStarted = false;
+const marketDataScheduler = createMarketDataScheduler();
 
 const shutdown = async (signal) => {
   if (shutdownStarted) {
@@ -827,6 +855,13 @@ const shutdown = async (signal) => {
   }
   shutdownStarted = true;
   console.info(`Received ${signal}; shutting down`);
+
+  try {
+    await marketDataScheduler.stop();
+  } catch {
+    console.error("Market-data scheduler shutdown failed");
+    process.exitCode = 1;
+  }
 
   let forceCloseTimer;
   if (server) {
@@ -872,10 +907,12 @@ const startServer = async () => {
 
     server = app.listen(PORT, () => {
       console.info(`HTTP server listening on port ${PORT}`);
+      marketDataScheduler.start();
     });
     server.on("error", () => {
       console.error("HTTP server failed to listen");
       process.exitCode = 1;
+      void marketDataScheduler.stop();
       void mongoose.disconnect();
     });
   } catch {

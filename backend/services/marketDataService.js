@@ -1,11 +1,19 @@
 const ALPHA_VANTAGE_URL = "https://www.alphavantage.co/query";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const STALE_CACHE_TTL_MS = 7 * CACHE_TTL_MS;
+const MAX_STALE_DAILY_AGE_MS = 30 * CACHE_TTL_MS;
 const MAX_REQUESTS_PER_24H = 25;
 const SOURCE = "Alpha Vantage";
 const RATE_LIMITED_CODE = "MARKET_DATA_RATE_LIMITED";
+const DAILY_QUOTA_EXHAUSTED_CODE = "MARKET_DATA_DAILY_QUOTA_EXHAUSTED";
+const PROVIDER_COOLDOWN_ID = "alpha-vantage-provider";
+
+// Local protection window for minute-based and unclassified limits, not an
+// assertion about Alpha Vantage's unpublished or account-specific policy.
+const SHORT_PROVIDER_COOLDOWN_MS = 60 * 1000;
 const INDIA_TIME_ZONE = "Asia/Kolkata";
 const MARKET_CLOSE_MINUTES = 15 * 60 + 30;
+
 const KNOWN_SYMBOLS = [
   { symbol: "INFY", providerSymbol: "INFY.BSE", companyName: "Infosys Limited" },
   { symbol: "ONGC", providerSymbol: "ONGC.BSE", companyName: "Oil & Natural Gas Corporation Limited" },
@@ -15,31 +23,44 @@ const KNOWN_SYMBOLS = [
   { symbol: "WIPRO", providerSymbol: "WIPRO.BSE", companyName: "Wipro Limited" },
   { symbol: "M&M", providerSymbol: "M&M.BSE", companyName: "Mahindra & Mahindra Limited" },
   { symbol: "RELIANCE", providerSymbol: "RELIANCE.BSE", companyName: "Reliance Industries Limited" },
-  { symbol: "HUL", providerSymbol: "HUL.BSE", companyName: "Hindustan Unilever Limited" },
+  { symbol: "HUL", providerSymbol: "HINDUNILVR.BSE", companyName: "Hindustan Unilever Limited" },
 ];
+
 const caches = {
   search: new Map(),
 };
+
 const inFlightRequests = new Map();
 const failedRequests = new Map();
 const dailyRequestsInFlight = new Map();
 const symbolResolutionsInFlight = new Map();
+
 const { MarketDataCacheModel } = require("../model/MarketDataCacheModel");
 const { MarketSymbolMappingModel } = require("../model/MarketSymbolMappingModel");
 const { AlphaVantageQuotaModel } = require("../model/AlphaVantageQuotaModel");
 const { logMarketDataUnavailable } = require("./marketDataLogging");
 
 class MarketDataError extends Error {
-  constructor(message, statusCode = 502, code = "MARKET_DATA_UNAVAILABLE") {
+  constructor(
+    message,
+    statusCode = 502,
+    code = "MARKET_DATA_UNAVAILABLE",
+    retryAt,
+  ) {
     super(message);
     this.name = "MarketDataError";
     this.statusCode = statusCode;
     this.code = code;
+
+    if (retryAt) {
+      this.retryAt = retryAt;
+    }
   }
 }
 
 const cacheValue = (cache, key, value) => {
   const now = Date.now();
+
   cache.set(key, {
     value,
     isStale: false,
@@ -57,19 +78,91 @@ const getQuotaWindowEnd = (date = new Date()) =>
     ),
   );
 
+const isValidDailyDate = (date) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) {
+    return false;
+  }
+
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+
+  return (
+    Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === date
+  );
+};
+
+const isCompletedDailyRow = (row, completedSessionDate) =>
+  row &&
+  isValidDailyDate(row.date) &&
+  row.date <= completedSessionDate &&
+  Number.isFinite(row.close);
+
+const isWithinMaximumStaleAge = (date, completedSessionDate) => {
+  const observationAge =
+    Date.parse(`${completedSessionDate}T00:00:00.000Z`) -
+    Date.parse(`${date}T00:00:00.000Z`);
+
+  return observationAge >= 0 && observationAge <= MAX_STALE_DAILY_AGE_MS;
+};
+
+const getUsableCachedRecord = (record, now = new Date()) => {
+  if (!record) {
+    return null;
+  }
+
+  const completedSessionDate = getLatestCompletedSessionDate(now);
+  const rowsByDate = new Map();
+
+  for (const row of Array.isArray(record.history) ? record.history : []) {
+    if (isCompletedDailyRow(row, completedSessionDate)) {
+      rowsByDate.set(row.date, row);
+    }
+  }
+
+  if (isCompletedDailyRow(record, completedSessionDate)) {
+    rowsByDate.set(
+      record.date,
+      Object.fromEntries(
+        ["date", "open", "high", "low", "close", "volume"]
+          .filter((key) => Object.hasOwn(record, key))
+          .map((key) => [key, record[key]]),
+      ),
+    );
+  }
+
+  const history = [...rowsByDate.values()].sort((first, second) =>
+    first.date.localeCompare(second.date),
+  );
+
+  const latest = history.at(-1);
+
+  if (!latest) {
+    return null;
+  }
+
+  if (!isWithinMaximumStaleAge(latest.date, completedSessionDate)) {
+    return null;
+  }
+
+  return { ...record, ...latest, history };
+};
+
 const getRetryAt = (error, failedAt = new Date()) =>
-  error.statusCode === 429
-    ? getQuotaWindowEnd(failedAt)
-    : new Date(
-        failedAt.getTime() +
-          (error.code === "MARKET_DATA_NOT_CONFIGURED"
-            ? 30 * 1000
-            : 5 * 60 * 1000),
-      );
+  error.retryAt instanceof Date
+    ? error.retryAt
+    : error.statusCode === 429
+      ? getQuotaWindowEnd(failedAt)
+      : new Date(
+          failedAt.getTime() +
+            (error.code === "MARKET_DATA_NOT_CONFIGURED"
+              ? 30 * 1000
+              : 5 * 60 * 1000),
+        );
 
 const loadCached = async (cache, key, loader) => {
   const cached = cache.get(key);
   const now = Date.now();
+
   if (cached && now < cached.expiresAt) {
     return { value: cached.value, isStale: cached.isStale };
   }
@@ -79,33 +172,42 @@ const loadCached = async (cache, key, loader) => {
   }
 
   const failedRequest = failedRequests.get(key);
+
   if (failedRequest && now < failedRequest.retryAt) {
     if (cached && now < cached.staleUntil) {
       return { value: cached.value, isStale: true };
     }
+
     throw failedRequest.error;
   }
 
   const request = (async () => {
     try {
       const value = await loader();
+
       cacheValue(cache, key, value);
       failedRequests.delete(key);
+
       return { value, isStale: false };
     } catch (error) {
       const failedAt = Date.now();
+
       failedRequests.set(key, {
         error,
         retryAt: getRetryAt(error, new Date(failedAt)).getTime(),
       });
+
       if (cached && Date.now() < cached.staleUntil) {
         cached.isStale = true;
+
         cached.expiresAt = Math.min(
           getRetryAt(error, new Date(failedAt)).getTime(),
           cached.staleUntil,
         );
+
         return { value: cached.value, isStale: true };
       }
+
       throw error;
     } finally {
       inFlightRequests.delete(key);
@@ -113,19 +215,25 @@ const loadCached = async (cache, key, loader) => {
   })();
 
   inFlightRequests.set(key, request);
+
   return request;
 };
 
 const reserveDailyRequest = async () => {
   const day = new Date().toISOString().slice(0, 10);
-  const quotaState = await AlphaVantageQuotaModel.findOne({ _id: day }).lean();
-  if (quotaState?.cooldownUntil && quotaState.cooldownUntil > new Date()) {
+  const requestBlock = await getProviderRequestBlock();
+
+  if (requestBlock) {
     throw new MarketDataError(
-      "Alpha Vantage's request limit has been reached. Please try again later.",
+      requestBlock.code === RATE_LIMITED_CODE
+        ? "Alpha Vantage's request limit has been reached. Please try again later."
+        : "The daily Alpha Vantage request budget has been reached. Please try again later.",
       429,
-      RATE_LIMITED_CODE,
+      requestBlock.code,
+      requestBlock.retryAt,
     );
   }
+
   try {
     await AlphaVantageQuotaModel.updateOne(
       { _id: day },
@@ -137,30 +245,97 @@ const reserveDailyRequest = async () => {
       throw error;
     }
   }
+
   const quota = await AlphaVantageQuotaModel.findOneAndUpdate(
     { _id: day, count: { $lt: MAX_REQUESTS_PER_24H } },
     { $inc: { count: 1 } },
     { returnDocument: "after" },
   );
+
   if (!quota) {
     throw new MarketDataError(
       "The daily Alpha Vantage request budget has been reached. Please try again later.",
       429,
-      RATE_LIMITED_CODE,
+      DAILY_QUOTA_EXHAUSTED_CODE,
+      getQuotaWindowEnd(),
     );
   }
 };
 
-const persistProviderCooldown = async () => {
-  const cooldownUntil = getQuotaWindowEnd();
-  try {
-    await AlphaVantageQuotaModel.updateOne(
-      { _id: new Date().toISOString().slice(0, 10) },
-      { $max: { cooldownUntil } },
-    );
-  } catch (error) {
-    console.error("Unable to persist Alpha Vantage quota cooldown", error);
+const getProviderRequestBlock = async (now = new Date()) => {
+  const day = now.toISOString().slice(0, 10);
+
+  const [quotaState, providerState] = await Promise.all([
+    AlphaVantageQuotaModel.findOne({ _id: day }).lean(),
+    AlphaVantageQuotaModel.findOne({ _id: PROVIDER_COOLDOWN_ID }).lean(),
+  ]);
+
+  const cooldownRetryAt = [
+    quotaState?.cooldownUntil,
+    providerState?.cooldownUntil,
+  ]
+    .map((until) => (until ? new Date(until) : null))
+    .filter((until) => until && until > now)
+    .sort((first, second) => second.getTime() - first.getTime())[0];
+
+  if (cooldownRetryAt) {
+    return { code: RATE_LIMITED_CODE, retryAt: cooldownRetryAt };
   }
+
+  if (quotaState?.count >= MAX_REQUESTS_PER_24H) {
+    return {
+      code: DAILY_QUOTA_EXHAUSTED_CODE,
+      retryAt: getQuotaWindowEnd(now),
+    };
+  }
+
+  return null;
+};
+
+const classifyRateLimit = (message) => {
+  if (
+    !/(?:rate[\s-]?limit|too many requests|frequency.{0,80}(?:exceed|limit|maximum)|(?:exceed|reached).{0,80}frequency|requests?\s+(?:per|each)\s+(?:minute|day)|calls?\s+(?:per|each)\s+(?:minute|day))/i.test(
+      message,
+    )
+  ) {
+    return null;
+  }
+
+  if (/\b(?:per|each)\s+(?:calendar\s+)?day\b|\bdaily\b/i.test(message)) {
+    return "daily";
+  }
+
+  if (/\b(?:per|each)\s+minute\b|\bminute(?:ly)?\b/i.test(message)) {
+    return "minute";
+  }
+
+  return "ambiguous";
+};
+
+const getProviderCooldownUntil = (limitType, now = new Date()) =>
+  limitType === "daily"
+    ? getQuotaWindowEnd(now)
+    : new Date(now.getTime() + SHORT_PROVIDER_COOLDOWN_MS);
+
+const persistProviderCooldown = async (cooldownUntil) => {
+  await AlphaVantageQuotaModel.updateOne(
+    { _id: PROVIDER_COOLDOWN_ID },
+    {
+      $setOnInsert: { count: 0 },
+      $max: { cooldownUntil },
+    },
+    { upsert: true },
+  );
+
+  const providerState = await AlphaVantageQuotaModel.findOne({
+    _id: PROVIDER_COOLDOWN_ID,
+  }).lean();
+
+  if (!providerState?.cooldownUntil) {
+    throw new Error("Unable to read back the persisted Alpha Vantage cooldown.");
+  }
+
+  return new Date(providerState.cooldownUntil);
 };
 
 const getMarketDayKey = (date) =>
@@ -179,7 +354,11 @@ const getIndiaMarketClock = (date) => {
     minute: "2-digit",
     hourCycle: "h23",
   }).formatToParts(date);
-  const parts = Object.fromEntries(values.map(({ type, value }) => [type, value]));
+
+  const parts = Object.fromEntries(
+    values.map(({ type, value }) => [type, value]),
+  );
+
   return {
     weekday: parts.weekday,
     minutes: Number(parts.hour) * 60 + Number(parts.minute),
@@ -191,33 +370,45 @@ const getConfiguredMarketHolidays = () => {
     .split(",")
     .map((date) => date.trim())
     .filter(Boolean);
+
   for (const date of holidays) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       throw new Error(
         "INDIA_MARKET_HOLIDAYS must contain comma-separated YYYY-MM-DD dates.",
       );
     }
+
     const parsed = new Date(`${date}T00:00:00.000Z`);
-    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+
+    if (
+      !Number.isFinite(parsed.getTime()) ||
+      parsed.toISOString().slice(0, 10) !== date
+    ) {
       throw new Error(
         "INDIA_MARKET_HOLIDAYS must contain valid YYYY-MM-DD dates.",
       );
     }
   }
+
   return new Set(holidays);
 };
 
 const isIndiaTradingDay = (dateKey, holidays) => {
   const weekday = new Date(`${dateKey}T00:00:00.000Z`).getUTCDay();
+
   return weekday !== 0 && weekday !== 6 && !holidays.has(dateKey);
 };
 
 const getPreviousMarketSession = (dateKey) => {
   const date = new Date(`${dateKey}T00:00:00.000Z`);
   const holidays = getConfiguredMarketHolidays();
+
   do {
     date.setUTCDate(date.getUTCDate() - 1);
-  } while (!isIndiaTradingDay(date.toISOString().slice(0, 10), holidays));
+  } while (
+    !isIndiaTradingDay(date.toISOString().slice(0, 10), holidays)
+  );
+
   return date.toISOString().slice(0, 10);
 };
 
@@ -225,11 +416,13 @@ const getLatestCompletedSessionDate = (now = new Date()) => {
   const dateKey = getMarketDayKey(now);
   const { weekday, minutes } = getIndiaMarketClock(now);
   const holidays = getConfiguredMarketHolidays();
+
   const isCompletedTradingDay =
     weekday !== "Sat" &&
     weekday !== "Sun" &&
     !holidays.has(dateKey) &&
     minutes >= MARKET_CLOSE_MINUTES;
+
   return isCompletedTradingDay
     ? dateKey
     : getPreviousMarketSession(dateKey);
@@ -238,6 +431,7 @@ const getLatestCompletedSessionDate = (now = new Date()) => {
 const canRefreshDailyData = (now = new Date()) => {
   const { weekday, minutes } = getIndiaMarketClock(now);
   const dateKey = getMarketDayKey(now);
+
   return (
     weekday !== "Sat" &&
     weekday !== "Sun" &&
@@ -249,9 +443,54 @@ const canRefreshDailyData = (now = new Date()) => {
 const isRecordStale = (record, now = new Date()) =>
   record.date < getLatestCompletedSessionDate(now);
 
+const getMarketDataRequestGroups = async (symbols, now = new Date()) => {
+  const cachedRecords = await MarketDataCacheModel.find({
+    symbol: { $in: symbols },
+  }).lean();
+
+  const recordsBySymbol = new Map(
+    cachedRecords.map((record) => [record.symbol, record]),
+  );
+
+  const groups = {
+    uncached: [],
+    refreshable: [],
+    cached: [],
+  };
+
+  for (const symbol of symbols) {
+    const record = getUsableCachedRecord(recordsBySymbol.get(symbol), now);
+
+    if (!record) {
+      groups.uncached.push(symbol);
+    } else if (isRecordStale(record, now)) {
+      groups.refreshable.push(symbol);
+    } else {
+      groups.cached.push(symbol);
+    }
+  }
+
+  return groups;
+};
+
 const wasAttemptedToday = (mapping, now = new Date()) =>
   mapping.lastFetchAttemptAt &&
   getMarketDayKey(mapping.lastFetchAttemptAt) === getMarketDayKey(now);
+
+const wasDailyFetchAttemptedToday = (mapping, now = new Date()) => {
+  const wasAttemptedToday =
+    mapping.lastDailyFetchAttemptAt &&
+    getMarketDayKey(mapping.lastDailyFetchAttemptAt) === getMarketDayKey(now);
+
+  if (
+    wasAttemptedToday &&
+    mapping.lastFetchErrorCode === RATE_LIMITED_CODE
+  ) {
+    return false;
+  }
+
+  return wasAttemptedToday;
+};
 
 const persistFetchStatus = async (symbol, values) => {
   await MarketSymbolMappingModel.updateOne(
@@ -261,14 +500,32 @@ const persistFetchStatus = async (symbol, values) => {
   );
 };
 
-const cachedDailyResult = async (symbol, record, mapping, now, fetchError) => {
+const cachedDailyResult = async (
+  symbol,
+  record,
+  mapping,
+  now,
+  fetchError,
+) => {
+  record = getUsableCachedRecord(record, now);
+
+  if (!record) {
+    throw new MarketDataError(
+      "No recent completed-session close is available.",
+      503,
+      "MARKET_DATA_UNAVAILABLE",
+    );
+  }
+
   const isStale = isRecordStale(record, now);
+
   if (Boolean(record.isStale) !== isStale) {
     await MarketDataCacheModel.updateOne(
       { symbol },
       { $set: { isStale } },
     );
   }
+
   return {
     record,
     isStale,
@@ -280,14 +537,20 @@ const statusCodeForFetchError = (code) => {
   if (code === RATE_LIMITED_CODE) {
     return 429;
   }
+
   if (code === "UNSUPPORTED_MARKET_SYMBOL") {
     return 404;
   }
+
   return 503;
 };
 
-const requestAlphaVantage = async (parameters) => {
+const requestAlphaVantage = async (
+  parameters,
+  { onRequestStarted } = {},
+) => {
   const apiKey = process.env.ALPHA_VANTAGE_API_KEY?.trim();
+
   if (!apiKey) {
     throw new MarketDataError(
       "Market data is not configured. Add ALPHA_VANTAGE_API_KEY to the backend .env file.",
@@ -297,17 +560,38 @@ const requestAlphaVantage = async (parameters) => {
   }
 
   const url = new URL(ALPHA_VANTAGE_URL);
+
   for (const [name, value] of Object.entries(parameters)) {
     url.searchParams.set(name, value);
   }
+
   url.searchParams.set("apikey", apiKey);
+
   await reserveDailyRequest();
 
   let response;
+
+  const requestStartedAt = new Date();
+
+  const responsePromise = Promise.resolve()
+    .then(() => fetch(url, { signal: AbortSignal.timeout(15000) }))
+    .then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+
   try {
-    response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    await onRequestStarted?.(requestStartedAt);
   } catch (error) {
+    console.error("Unable to persist market-data request attempt", error);
+  }
+
+  const responseResult = await responsePromise;
+
+  if (responseResult.error) {
+    const error = responseResult.error;
     const statusCode = error.name === "TimeoutError" ? 504 : 502;
+
     throw new MarketDataError(
       statusCode === 504
         ? "The market-data provider timed out. Please try again later."
@@ -317,12 +601,38 @@ const requestAlphaVantage = async (parameters) => {
     );
   }
 
+  response = responseResult.value;
+
   if (response.status === 429) {
-    await persistProviderCooldown();
+    let providerMessage;
+
+    try {
+      const errorPayload = await response.json?.();
+
+      if (errorPayload && typeof errorPayload === "object") {
+        providerMessage =
+          errorPayload.Note ||
+          errorPayload.Information ||
+          errorPayload.Message;
+      }
+    } catch {
+      // HTTP 429 remains a rate limit even when its optional body is unusable.
+    }
+
+    const limitType =
+      typeof providerMessage === "string"
+        ? classifyRateLimit(providerMessage) || "ambiguous"
+        : "ambiguous";
+
+    const retryAt = await persistProviderCooldown(
+      getProviderCooldownUntil(limitType),
+    );
+
     throw new MarketDataError(
       "Alpha Vantage's request limit has been reached. Please try again later.",
       429,
       RATE_LIMITED_CODE,
+      retryAt,
     );
   }
 
@@ -335,6 +645,7 @@ const requestAlphaVantage = async (parameters) => {
   }
 
   let payload;
+
   try {
     payload = await response.json();
   } catch {
@@ -345,7 +656,11 @@ const requestAlphaVantage = async (parameters) => {
     );
   }
 
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload)
+  ) {
     throw new MarketDataError(
       "The market-data provider returned malformed data.",
       502,
@@ -354,20 +669,29 @@ const requestAlphaVantage = async (parameters) => {
   }
 
   if (payload.Note || payload.Information) {
-    const providerMessage = String(payload.Note || payload.Information);
-    const isRateLimited =
-      /frequency|rate.?limit|requests per day|requests per minute/i.test(
-        providerMessage,
-      );
-    if (isRateLimited) {
-      await persistProviderCooldown();
+    const providerMessage = String(
+      payload.Note || payload.Information,
+    );
+
+    const limitType = classifyRateLimit(providerMessage);
+
+    let retryAt = limitType
+      ? getProviderCooldownUntil(limitType)
+      : undefined;
+
+    if (retryAt) {
+      retryAt = await persistProviderCooldown(retryAt);
     }
+
     throw new MarketDataError(
-      isRateLimited
+      limitType
         ? "Alpha Vantage's request limit has been reached. Please try again later."
         : "Alpha Vantage rejected the request. Check the API key and requested market data.",
-      isRateLimited ? 429 : 503,
-      isRateLimited ? RATE_LIMITED_CODE : "MARKET_DATA_PROVIDER_REJECTED",
+      limitType ? 429 : 503,
+      limitType
+        ? RATE_LIMITED_CODE
+        : "MARKET_DATA_PROVIDER_REJECTED",
+      retryAt,
     );
   }
 
@@ -409,13 +733,17 @@ const normalizeSearchMatches = (payload) => {
 
 const getSymbolSearchMatches = async (query) => {
   const normalizedQuery = query.toUpperCase();
-  return loadCached(caches.search, `search:${normalizedQuery}`, async () =>
-    normalizeSearchMatches(
-      await requestAlphaVantage({
-        function: "SYMBOL_SEARCH",
-        keywords: query,
-      }),
-    ),
+
+  return loadCached(
+    caches.search,
+    `search:${normalizedQuery}`,
+    async () =>
+      normalizeSearchMatches(
+        await requestAlphaVantage({
+          function: "SYMBOL_SEARCH",
+          keywords: query,
+        }),
+      ),
   );
 };
 
@@ -430,6 +758,7 @@ const searchResultFromMapping = (mapping, isStale = false) => ({
 
 const searchMarketSymbols = async (keywords) => {
   const query = String(keywords || "").trim();
+
   if (query.length < 2 || query.length > 50) {
     throw new MarketDataError(
       "Search keywords must be between 2 and 50 characters.",
@@ -440,31 +769,49 @@ const searchMarketSymbols = async (keywords) => {
 
   const queryKey = normalizeSearchQuery(query);
   const normalizedTicker = normalizeTicker(query);
+
   const knownMatches = KNOWN_SYMBOLS.filter(
     (known) =>
       (normalizedTicker.length > 0 &&
         normalizeTicker(known.symbol).startsWith(normalizedTicker)) ||
       known.companyName.toLowerCase().includes(queryKey),
   );
+
   if (knownMatches.length > 0) {
-    return knownMatches.map((match) => searchResultFromMapping(match));
+    return knownMatches.map((match) =>
+      searchResultFromMapping(match),
+    );
   }
 
   const persistedSearch = await MarketSymbolMappingModel.find({
     searchQueries: queryKey,
   }).lean();
+
   if (persistedSearch.length > 0) {
-    return persistedSearch.map((mapping) => searchResultFromMapping(mapping));
+    return persistedSearch.map((mapping) =>
+      searchResultFromMapping(mapping),
+    );
   }
 
   const persistedSymbol = await MarketSymbolMappingModel.findOne({
-    $or: [{ symbol: query.toUpperCase() }, { providerSymbol: query.toUpperCase() }],
+    $or: [
+      { symbol: query.toUpperCase() },
+      { providerSymbol: query.toUpperCase() },
+    ],
   }).lean();
+
   if (persistedSymbol?.providerSymbol) {
     return [searchResultFromMapping(persistedSymbol)];
   }
-  if (persistedSymbol && wasAttemptedToday(persistedSymbol)) {
-    const code = persistedSymbol.lastFetchErrorCode || "MARKET_DATA_UNAVAILABLE";
+
+  if (
+    persistedSymbol &&
+    wasAttemptedToday(persistedSymbol)
+  ) {
+    const code =
+      persistedSymbol.lastFetchErrorCode ||
+      "MARKET_DATA_UNAVAILABLE";
+
     throw new MarketDataError(
       persistedSymbol.lastFetchError ||
         "Market data was already checked for this symbol today.",
@@ -474,12 +821,15 @@ const searchMarketSymbols = async (keywords) => {
   }
 
   const cached = await getSymbolSearchMatches(query);
+
   await Promise.all(
     cached.value.map(async (match) => {
       const known = KNOWN_SYMBOLS.find(
         (entry) => entry.providerSymbol === match.symbol,
       );
+
       const symbol = known?.symbol || match.symbol;
+
       const mapping = {
         symbol,
         providerSymbol: match.symbol,
@@ -489,6 +839,7 @@ const searchMarketSymbols = async (keywords) => {
         currency: match.currency,
         matchScore: match.matchScore,
       };
+
       await MarketSymbolMappingModel.updateOne(
         { symbol },
         {
@@ -499,6 +850,7 @@ const searchMarketSymbols = async (keywords) => {
       );
     }),
   );
+
   return cached.value.map((match) => ({
     symbol: match.symbol,
     companyName: match.companyName,
@@ -507,14 +859,18 @@ const searchMarketSymbols = async (keywords) => {
   }));
 };
 
-const normalizeTicker = (symbol) => symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
+const normalizeTicker = (symbol) =>
+  symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 const resolveProviderSymbol = async (symbol) => {
   if (symbolResolutionsInFlight.has(symbol)) {
     return symbolResolutionsInFlight.get(symbol);
   }
+
   const resolution = resolveProviderSymbolOnce(symbol);
+
   symbolResolutionsInFlight.set(symbol, resolution);
+
   try {
     return await resolution;
   } finally {
@@ -522,25 +878,127 @@ const resolveProviderSymbol = async (symbol) => {
   }
 };
 
-const resolveProviderSymbolOnce = async (symbol) => {
-  const known = KNOWN_SYMBOLS.find((entry) => entry.symbol === symbol);
-  if (known) {
-    const persisted = await MarketSymbolMappingModel.findOneAndUpdate(
+/*
+ * FIX:
+ * Previously, known mappings used only $setOnInsert.
+ * That meant an existing MongoDB document containing HUL.BSE
+ * would never be corrected to HINDUNILVR.BSE.
+ *
+ * This function now:
+ * 1. Reads the existing MongoDB mapping.
+ * 2. Creates it if missing.
+ * 3. Checks whether the provider symbol has changed.
+ * 4. Updates an outdated mapping.
+ * 5. Clears failed-attempt state when the provider symbol changes.
+ * 6. Removes cached data associated with the old provider symbol.
+ */
+const resolveKnownProviderSymbol = async (known) => {
+  let persisted = await MarketSymbolMappingModel.findOne({
+    symbol: known.symbol,
+  }).lean();
+
+  // Create the mapping if it does not exist.
+  // Handle a concurrent insert from another backend instance.
+  if (!persisted) {
+    try {
+      persisted = await MarketSymbolMappingModel.findOneAndUpdate(
+        { symbol: known.symbol },
+        { $setOnInsert: known },
+        {
+          returnDocument: "after",
+          upsert: true,
+        },
+      ).lean();
+    } catch (error) {
+      if (error.code !== 11000) {
+        throw error;
+      }
+
+      persisted = await MarketSymbolMappingModel.findOne({
+        symbol: known.symbol,
+      }).lean();
+
+      if (!persisted) {
+        throw error;
+      }
+    }
+  }
+
+  if (!persisted) {
+    throw new Error(
+      `Unable to create or load the provider mapping for ${known.symbol}.`,
+    );
+  }
+
+  const providerSymbolChanged =
+    persisted.providerSymbol !== known.providerSymbol;
+
+  const companyNameChanged =
+    persisted.companyName !== known.companyName;
+
+  // Do not clear a same-day failed attempt on every request.
+  // Clear it only when the canonical provider symbol changes.
+  if (!providerSymbolChanged && !companyNameChanged) {
+    return persisted;
+  }
+
+  const mappingUpdates = {
+    providerSymbol: known.providerSymbol,
+    companyName: known.companyName,
+  };
+
+  if (providerSymbolChanged) {
+    Object.assign(mappingUpdates, {
+      lastFetchAttemptAt: null,
+      lastDailyFetchAttemptAt: null,
+      lastDailyFetchAttemptHadCache: null,
+      lastFetchError: null,
+      lastFetchErrorCode: null,
+    });
+  }
+
+  const updated =
+    await MarketSymbolMappingModel.findOneAndUpdate(
       { symbol: known.symbol },
-      { $setOnInsert: known },
-      { returnDocument: "after", upsert: true },
+      { $set: mappingUpdates },
+      { returnDocument: "after" },
     ).lean();
-    return persisted.toObject ? persisted.toObject() : persisted;
+
+  if (providerSymbolChanged) {
+    // Old cached prices must not be shown as if they came
+    // from the corrected provider symbol.
+    if (typeof MarketDataCacheModel.deleteOne === "function") {
+      await MarketDataCacheModel.deleteOne({
+        symbol: known.symbol,
+      });
+    }
+  }
+
+  return updated || { ...persisted, ...mappingUpdates };
+};
+
+const resolveProviderSymbolOnce = async (symbol) => {
+  const known = KNOWN_SYMBOLS.find(
+    (entry) => entry.symbol === symbol,
+  );
+
+  if (known) {
+    return resolveKnownProviderSymbol(known);
   }
 
   const persisted = await MarketSymbolMappingModel.findOne({
     $or: [{ symbol }, { providerSymbol: symbol }],
   }).lean();
+
   if (persisted?.providerSymbol) {
     return persisted;
   }
+
   if (persisted && wasAttemptedToday(persisted)) {
-    const code = persisted.lastFetchErrorCode || "MARKET_DATA_UNAVAILABLE";
+    const code =
+      persisted.lastFetchErrorCode ||
+      "MARKET_DATA_UNAVAILABLE";
+
     throw new MarketDataError(
       persisted.lastFetchError ||
         "Market data was already checked for this symbol today.",
@@ -554,27 +1012,39 @@ const resolveProviderSymbolOnce = async (symbol) => {
     lastFetchError: null,
     lastFetchErrorCode: null,
   });
+
   try {
-    const { value: matches, isStale } = await getSymbolSearchMatches(symbol);
+    const { value: matches, isStale } =
+      await getSymbolSearchMatches(symbol);
+
     const normalizedSymbol = normalizeTicker(symbol);
+
     if (symbol.includes(".")) {
       const exactProviderMatch = matches.find(
-        (match) => match.symbol.toUpperCase() === symbol.toUpperCase(),
+        (match) =>
+          match.symbol.toUpperCase() === symbol.toUpperCase(),
       );
+
       if (exactProviderMatch) {
         const chosen = exactProviderMatch;
+
         const mappedSymbol =
-          KNOWN_SYMBOLS.find((entry) => entry.providerSymbol === chosen.symbol)
-            ?.symbol || symbol;
+          KNOWN_SYMBOLS.find(
+            (entry) => entry.providerSymbol === chosen.symbol,
+          )?.symbol || symbol;
+
         await persistResolvedSymbol(mappedSymbol, chosen);
+
         return { ...chosen, symbol: mappedSymbol, isStale };
       }
     }
 
     const exactTickerMatches = matches.filter(
       (match) =>
-        normalizeTicker(match.symbol.split(".")[0]) === normalizedSymbol,
+        normalizeTicker(match.symbol.split(".")[0]) ===
+        normalizedSymbol,
     );
+
     if (exactTickerMatches.length === 0) {
       throw new MarketDataError(
         `Alpha Vantage did not find a supported match for ${symbol}.`,
@@ -586,38 +1056,51 @@ const resolveProviderSymbolOnce = async (symbol) => {
     const indiaMatches = exactTickerMatches.filter((match) =>
       /india/i.test(match.region || ""),
     );
+
     const candidates =
-      indiaMatches.length > 0 ? indiaMatches : exactTickerMatches;
+      indiaMatches.length > 0
+        ? indiaMatches
+        : exactTickerMatches;
 
     candidates.sort((first, second) => {
       const firstBse = /\.BSE$/i.test(first.symbol);
       const secondBse = /\.BSE$/i.test(second.symbol);
+
       if (firstBse !== secondBse) {
         return firstBse ? -1 : 1;
       }
+
       return second.matchScore - first.matchScore;
     });
 
     const chosen = candidates[0];
+
     const mappedSymbol =
-      KNOWN_SYMBOLS.find((entry) => entry.providerSymbol === chosen.symbol)
-        ?.symbol || symbol;
+      KNOWN_SYMBOLS.find(
+        (entry) => entry.providerSymbol === chosen.symbol,
+      )?.symbol || symbol;
+
     await persistResolvedSymbol(mappedSymbol, chosen);
+
     return { ...chosen, symbol: mappedSymbol, isStale };
   } catch (error) {
     const message =
       error instanceof Error
         ? error.message
         : "The market-data provider returned an unknown error.";
+
     const code =
       error instanceof MarketDataError
         ? error.code
         : "MARKET_DATA_PROVIDER_UNAVAILABLE";
+
     await persistFetchStatus(symbol, {
       lastFetchError: message,
       lastFetchErrorCode: code,
     });
+
     logMarketDataUnavailable(symbol, error);
+
     throw error;
   }
 };
@@ -636,7 +1119,9 @@ const persistResolvedSymbol = async (symbol, match) => {
         lastFetchError: null,
         lastFetchErrorCode: null,
       },
-      $addToSet: { searchQueries: normalizeSearchQuery(symbol) },
+      $addToSet: {
+        searchQueries: normalizeSearchQuery(symbol),
+      },
     },
     { upsert: true },
   );
@@ -644,6 +1129,7 @@ const persistResolvedSymbol = async (symbol, match) => {
 
 const parseDailySeries = (payload) => {
   const series = payload["Time Series (Daily)"];
+
   if (!series || typeof series !== "object" || Array.isArray(series)) {
     throw new MarketDataError(
       "No daily price history was returned for that symbol.",
@@ -664,11 +1150,17 @@ const parseDailySeries = (payload) => {
     .filter(
       (row) =>
         /^\d{4}-\d{2}-\d{2}$/.test(row.date) &&
-        [row.open, row.high, row.low, row.close, row.volume].every(
-          Number.isFinite,
-        ),
+        [
+          row.open,
+          row.high,
+          row.low,
+          row.close,
+          row.volume,
+        ].every(Number.isFinite),
     )
-    .sort((first, second) => first.date.localeCompare(second.date));
+    .sort((first, second) =>
+      first.date.localeCompare(second.date),
+    );
 
   if (rows.length === 0) {
     throw new MarketDataError(
@@ -682,9 +1174,15 @@ const parseDailySeries = (payload) => {
 };
 
 const getDailySeries = async (symbol, mapping) => {
-  const cached = await MarketDataCacheModel.findOne({ symbol }).lean();
   const now = new Date();
+
+  const persistedCache =
+    await MarketDataCacheModel.findOne({ symbol }).lean();
+
+  const cached = getUsableCachedRecord(persistedCache, now);
+
   const cacheKey = `daily:${symbol}`;
+
   if (dailyRequestsInFlight.has(cacheKey)) {
     return dailyRequestsInFlight.get(cacheKey);
   }
@@ -693,22 +1191,18 @@ const getDailySeries = async (symbol, mapping) => {
     return cachedDailyResult(symbol, cached, mapping, now);
   }
 
-  if (!canRefreshDailyData(now)) {
+  if (
+    wasDailyFetchAttemptedToday(mapping, now) &&
+    (!cached || mapping.lastDailyFetchAttemptHadCache !== false)
+  ) {
     if (cached) {
       return cachedDailyResult(symbol, cached, mapping, now);
     }
-    throw new MarketDataError(
-      "No completed-session close is cached. Daily prices refresh after the next market session.",
-      503,
-      "MARKET_DATA_UNAVAILABLE",
-    );
-  }
 
-  if (wasAttemptedToday(mapping, now)) {
-    if (cached) {
-      return cachedDailyResult(symbol, cached, mapping, now);
-    }
-    const code = mapping.lastFetchErrorCode || "MARKET_DATA_UNAVAILABLE";
+    const code =
+      mapping.lastFetchErrorCode ||
+      "MARKET_DATA_UNAVAILABLE";
+
     throw new MarketDataError(
       mapping.lastFetchError ||
         "Market data was already checked for this session and is unavailable.",
@@ -717,30 +1211,74 @@ const getDailySeries = async (symbol, mapping) => {
     );
   }
 
+  let providerRequestStarted = false;
+
   const request = (async () => {
-    const attemptedAt = new Date();
-    await persistFetchStatus(symbol, {
-      lastFetchAttemptAt: attemptedAt,
-      lastFetchError: null,
-      lastFetchErrorCode: null,
-    });
     try {
+      const completedSessionDate =
+        getLatestCompletedSessionDate(new Date());
+
       const rows = parseDailySeries(
-        await requestAlphaVantage({
-          function: "TIME_SERIES_DAILY",
-          symbol: mapping.providerSymbol,
-          outputsize: "compact",
-        }),
+        await requestAlphaVantage(
+          {
+            function: "TIME_SERIES_DAILY",
+            symbol: mapping.providerSymbol,
+            outputsize: "compact",
+          },
+          {
+            onRequestStarted: async (attemptedAt) => {
+              providerRequestStarted = true;
+
+              await persistFetchStatus(symbol, {
+                lastFetchAttemptAt: attemptedAt,
+                lastDailyFetchAttemptAt: attemptedAt,
+                lastDailyFetchAttemptHadCache: Boolean(cached),
+                lastFetchError: null,
+                lastFetchErrorCode: null,
+              });
+            },
+          },
+        ),
+      ).filter(
+        (row) => row.date <= completedSessionDate,
       );
+
+      if (rows.length === 0) {
+        throw new MarketDataError(
+          "The provider has not returned a completed-session daily close.",
+          503,
+          "MARKET_DATA_UNAVAILABLE",
+        );
+      }
+
       const latest = rows.at(-1);
+
+      if (
+        !isWithinMaximumStaleAge(
+          latest.date,
+          completedSessionDate,
+        )
+      ) {
+        throw new MarketDataError(
+          "The provider has not returned a recent completed-session close.",
+          503,
+          "MARKET_DATA_UNAVAILABLE",
+        );
+      }
+
       if (cached && latest.date < cached.date) {
         const message =
           "The provider did not return a newer daily close; the cached close was retained.";
+
         await persistFetchStatus(symbol, {
           lastFetchError: message,
           lastFetchErrorCode: "MARKET_DATA_NOT_UPDATED",
         });
-        console.warn(`Market data refresh did not advance ${symbol}: ${message}`);
+
+        console.warn(
+          `Market data refresh did not advance ${symbol}: ${message}`,
+        );
+
         return cachedDailyResult(
           symbol,
           cached,
@@ -749,30 +1287,35 @@ const getDailySeries = async (symbol, mapping) => {
           message,
         );
       }
-      const record = await MarketDataCacheModel.findOneAndUpdate(
-        { symbol },
-        {
-          $set: {
-            symbol,
-            providerSymbol: mapping.providerSymbol,
-            companyName: mapping.companyName,
-            ...latest,
-            history: rows,
-            fetchedAt: new Date(),
-            source: SOURCE,
-            isStale: latest.date < getLatestCompletedSessionDate(new Date()),
+
+      const record =
+        await MarketDataCacheModel.findOneAndUpdate(
+          { symbol },
+          {
+            $set: {
+              symbol,
+              providerSymbol: mapping.providerSymbol,
+              companyName: mapping.companyName,
+              ...latest,
+              history: rows,
+              fetchedAt: new Date(),
+              source: SOURCE,
+              isStale:
+                latest.date < completedSessionDate,
+            },
           },
-        },
-        {
-          returnDocument: "after",
-          upsert: true,
-          setDefaultsOnInsert: true,
-        },
-      ).lean();
+          {
+            returnDocument: "after",
+            upsert: true,
+            setDefaultsOnInsert: true,
+          },
+        ).lean();
+
       await persistFetchStatus(symbol, {
         lastFetchError: null,
         lastFetchErrorCode: null,
       });
+
       return {
         record,
         isStale: isRecordStale(record, new Date()),
@@ -783,16 +1326,28 @@ const getDailySeries = async (symbol, mapping) => {
         error instanceof Error
           ? error.message
           : "The market-data provider returned an unknown error.";
+
       const code =
         error instanceof MarketDataError
           ? error.code
           : "MARKET_DATA_PROVIDER_UNAVAILABLE";
-      await persistFetchStatus(symbol, {
-        lastFetchError: message,
-        lastFetchErrorCode: code,
-      });
+
+      if (providerRequestStarted) {
+        await persistFetchStatus(symbol, {
+          lastFetchError: message,
+          lastFetchErrorCode: code,
+        });
+      }
+
       logMarketDataUnavailable(symbol, error);
-      const fallback = await MarketDataCacheModel.findOne({ symbol }).lean();
+
+      const fallback = getUsableCachedRecord(
+        await MarketDataCacheModel.findOne({
+          symbol,
+        }).lean(),
+        new Date(),
+      );
+
       if (fallback) {
         return cachedDailyResult(
           symbol,
@@ -802,6 +1357,7 @@ const getDailySeries = async (symbol, mapping) => {
           message,
         );
       }
+
       throw error;
     } finally {
       dailyRequestsInFlight.delete(cacheKey);
@@ -809,6 +1365,7 @@ const getDailySeries = async (symbol, mapping) => {
   })();
 
   dailyRequestsInFlight.set(cacheKey, request);
+
   return request;
 };
 
@@ -824,21 +1381,32 @@ const makeMarketHistory = (symbol, mapping, cached) => ({
 });
 
 const getMarketHistory = async (symbol) => {
-  const normalizedSymbol = String(symbol || "").trim().toUpperCase();
+  const normalizedSymbol = String(symbol || "")
+    .trim()
+    .toUpperCase();
+
   if (!/^[A-Z0-9.&_-]{1,30}$/.test(normalizedSymbol)) {
-    throw new MarketDataError("A valid stock symbol is required.", 400, "INVALID_SYMBOL");
+    throw new MarketDataError(
+      "A valid stock symbol is required.",
+      400,
+      "INVALID_SYMBOL",
+    );
   }
 
   if (
     !canRefreshDailyData() &&
-    !KNOWN_SYMBOLS.some((known) => known.symbol === normalizedSymbol)
+    !KNOWN_SYMBOLS.some(
+      (known) => known.symbol === normalizedSymbol,
+    )
   ) {
-    const persistedMapping = await MarketSymbolMappingModel.findOne({
-      $or: [
-        { symbol: normalizedSymbol },
-        { providerSymbol: normalizedSymbol },
-      ],
-    }).lean();
+    const persistedMapping =
+      await MarketSymbolMappingModel.findOne({
+        $or: [
+          { symbol: normalizedSymbol },
+          { providerSymbol: normalizedSymbol },
+        ],
+      }).lean();
+
     if (!persistedMapping) {
       throw new MarketDataError(
         "No cached provider mapping is available while the market is closed.",
@@ -849,17 +1417,32 @@ const getMarketHistory = async (symbol) => {
   }
 
   const match = await resolveProviderSymbol(normalizedSymbol);
-  const cached = await getDailySeries(match.symbol, match);
-  return makeMarketHistory(normalizedSymbol, match, cached);
+
+  const cached = await getDailySeries(
+    match.symbol,
+    match,
+  );
+
+  return makeMarketHistory(
+    normalizedSymbol,
+    match,
+    cached,
+  );
 };
 
 const getMarketQuote = async (symbol) => {
   const history = await getMarketHistory(symbol);
+
   const latest = history.data.at(-1);
   const previous = history.data.at(-2);
+
   const previousClose = previous?.close ?? null;
+
   const change =
-    previousClose !== null ? latest.close - previousClose : null;
+    previousClose !== null
+      ? latest.close - previousClose
+      : null;
+
   const changePercent =
     previousClose !== null && previousClose !== 0
       ? (change / previousClose) * 100
@@ -886,9 +1469,16 @@ const getMarketQuote = async (symbol) => {
 };
 
 const getWatchlistSymbol = async (symbol) => {
-  const normalizedSymbol = String(symbol || "").trim().toUpperCase();
+  const normalizedSymbol = String(symbol || "")
+    .trim()
+    .toUpperCase();
+
   if (!/^[A-Z0-9.&_-]{1,30}$/.test(normalizedSymbol)) {
-    throw new MarketDataError("A valid stock symbol is required.", 400, "INVALID_SYMBOL");
+    throw new MarketDataError(
+      "A valid stock symbol is required.",
+      400,
+      "INVALID_SYMBOL",
+    );
   }
 
   const known = KNOWN_SYMBOLS.find(
@@ -896,6 +1486,7 @@ const getWatchlistSymbol = async (symbol) => {
       entry.symbol === normalizedSymbol ||
       entry.providerSymbol === normalizedSymbol,
   );
+
   if (known) {
     return known.symbol;
   }
@@ -906,6 +1497,7 @@ const getWatchlistSymbol = async (symbol) => {
       { providerSymbol: normalizedSymbol },
     ],
   }).lean();
+
   if (!mapping?.providerSymbol) {
     throw new MarketDataError(
       "Choose a symbol with a confirmed market-data provider mapping.",
@@ -913,6 +1505,7 @@ const getWatchlistSymbol = async (symbol) => {
       "UNSUPPORTED_MARKET_SYMBOL",
     );
   }
+
   return mapping.symbol;
 };
 
@@ -920,6 +1513,11 @@ module.exports = {
   MarketDataError,
   getMarketHistory,
   getMarketQuote,
+  getMarketDataRequestGroups,
+  getProviderRequestBlock,
+  getMarketDayKey,
+  getIndiaMarketClock,
+  getConfiguredMarketHolidays,
   getWatchlistSymbol,
   searchMarketSymbols,
 };

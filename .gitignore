@@ -28,5 +28,6 @@ pnpm-debug.log*
 
 # Local files
 *.local
-.vercel
-.env*
+
+# Local Vercel project configuration
+**/.vercel/
